@@ -64,10 +64,82 @@ def test_ledger_round_trip_is_exact_and_idempotent(tmp_path):
     assert row["result"] == "win" and row["line"] == -4.5 and row["details"]["tier"] in ("bet", "lean", "pass")
 
 
+def test_worst_price_is_the_last_price_that_keeps_the_same_call():
+    table = {("CBB", "total", "2-5%"): dict(n=272, wins=155, losses=117, roi=0.094)}
+    # 55.36% at -113 is a bet; it stays one through -118 (EV 2.3%) and stops at -119 (EV 1.9%)
+    assert picks.tier_of("CBB", "total", picks.expected_value(0.5536, -118), table)[0] == "bet"
+    assert picks.tier_of("CBB", "total", picks.expected_value(0.5536, -119), table)[0] != "bet"
+    assert picks.worst_price("CBB", "total", 0.5536, 0.0, -113, "bet", table) == -118
+
+
+def test_worst_price_stops_where_a_smaller_edge_has_lost_money():
+    table = {("CBB", "total", "5-10%"): dict(n=117, wins=66, losses=51, roi=0.081),
+             ("CBB", "total", "2-5%"): dict(n=272, wins=130, losses=142, roi=-0.06)}
+    limit = picks.worst_price("CBB", "total", 0.56, 0.0, -111, "bet", table)
+    assert picks.expected_value(0.56, limit) >= 0.05 > picks.expected_value(0.56, picks.next_worse_price(limit))
+
+
+def test_worst_price_crosses_even_money_and_never_beats_the_posted_price():
+    assert [picks.next_worse_price(p) for p in (104, 101, 100, -101, -110)] == [103, 100, -101, -102, -111]
+    table = {("CBB", "total", "2-5%"): dict(n=272, wins=155, losses=117, roi=0.094)}
+    assert picks.worst_price("CBB", "total", 0.521, 0.0, 101, "bet", table) == -104
+    # the stamped call no longer holds at the posted price: there is no room below it
+    assert picks.worst_price("CBB", "total", 0.521, 0.0, -110, "bet", table) == -110
+    assert picks.worst_price("NBA", "prop_pts", 0.58, 0.0, -113, "pass", table) is None
+
+
+def test_live_record_separates_bets_from_passes_by_league_and_market():
+    from app.services import seed
+
+    eng = create_engine("sqlite://")
+    Base.metadata.create_all(eng)
+    db = sessionmaker(bind=eng, expire_on_commit=False)()
+    seed.seed_registry(db)
+    now = datetime.now(timezone.utc)
+    seq = [  # league, market, selection, days ago, price, prob, tier, result, home margin or total
+        ("CBB", "total", "over", 2, -110, 0.56, "bet", "win", 160.0),
+        ("CBB", "total", "over", 20, -110, 0.56, "bet", "loss", 130.0),
+        ("NBA", "moneyline", "away", 1, -110, 0.58, "pass", "win", -22.0),
+        ("NBA", "moneyline", "home", 12, -110, 0.58, "pass", "loss", -4.0),
+        ("NBA", "moneyline", "home", 13, -200, 0.60, "pass", "win", 9.0),  # negative EV: not a pick the model liked
+    ]
+    mvs = {}
+    for lg in ("NBA", "CBB"):
+        mvs[lg] = m.ModelVersion(league=lg, name="game", version=f"{lg}-t", algorithm="x", data_source="real", is_active=True)
+        db.add(mvs[lg])
+    db.flush()
+    for i, (lg, mk, sel, ago, price, prob, tier, result, actual) in enumerate(seq):
+        home, away = db.scalars(select(m.Team).where(m.Team.league == lg).limit(2)).all()
+        st = now - timedelta(days=ago)
+        g = m.Game(league=lg, season="2026-27", start_time=st, home_team_id=home.id, away_team_id=away.id, status="final",
+                   source="espn", provider_ids={"espn": str(i)}, is_demo=False, pregame_context={})
+        db.add(g)
+        db.flush()
+        db.add(m.Prediction(league=lg, game_id=g.id, model_version_id=mvs[lg].id, market=mk, selection=sel, line=None if mk == "moneyline" else 145.5,
+                            price_american=price, predicted_prob=prob, predicted_value=1.0, data_as_of=st - timedelta(hours=3),
+                            created_at=st - timedelta(hours=3), result=result, actual_value=actual, details={"mode": "live", "p_push": 0.0, "tier": tier}))
+    db.commit()
+    rec = picks.live_record(db)
+    kinds = {(k["league"], k["group"]): k for k in rec["by_kind"]}
+    cbb, nba = kinds[("CBB", "total")], kinds[("NBA", "moneyline")]
+    assert (cbb["bets"]["wins"], cbb["bets"]["losses"]) == (1, 1) and cbb["liked"] is None
+    assert nba["bets"] is None  # a pass never counts as a bet
+    assert (nba["wins"], nba["losses"]) == (2, 1)
+    assert (nba["liked"]["wins"], nba["liked"]["losses"]) == (1, 1)
+    assert abs(nba["liked"]["need"] - 110 / 210) < 1e-9
+    assert (nba["last7"]["wins"], nba["last7"]["losses"]) == (1, 0)
+    assert [r["tier"] for r in rec["recent_bets"]] == ["bet", "bet"] and rec["recent_bets"][0]["result"] == "win"
+    assert rec["last_bet"] == rec["recent_bets"][0]["date"]
+    ml = next(r for r in rec["recent"] if r["market"] == "moneyline" and r["selection"] == "away")
+    assert ml["margin"] == 22.0  # from the picked team's side, not the home team's
+    assert picks.live_record(db, "NBA")["recent_bets"] == [] and picks.live_record(db, "NBA")["last_bet"] is None
+
+
 def test_picks_endpoints(client, trained):
     b = client.get("/api/picks/board?hours=72")
     assert b.status_code == 200 and {"rows", "rules"} <= set(b.json())
     for r in b.json()["rows"][:10]:
         assert r["tier"] in ("bet", "lean", "pass") and 0 < r["breakeven"] < 1 and r["stake"] in (0.0, 0.5, 1.0)
+        assert (r["worst_price"] is None) == (r["tier"] == "pass")
     rec = client.get("/api/picks/record")
-    assert rec.status_code == 200 and "by_tier" in rec.json()
+    assert rec.status_code == 200 and {"by_tier", "by_kind", "recent_bets", "last_bet"} <= set(rec.json())

@@ -7,6 +7,8 @@
  * stay as archived before tip-off; only the scoreboard fields change.
  */
 
+import { parseOdds, type LiveOdds } from "./signals";
+
 const ESPN = "https://site.api.espn.com/apis/site/v2/sports/basketball";
 const PATH: Record<string, string> = { NBA: "nba", CBB: "mens-college-basketball" };
 const TTL_MS = 25_000;
@@ -18,6 +20,7 @@ export interface LiveState {
   home_score: number | null;
   away_score: number | null;
   detail: string | null;
+  odds: LiveOdds | null;
 }
 
 type Board = Record<string, LiveState>;
@@ -53,6 +56,7 @@ async function fetchBoard(league: string, ymd: string): Promise<Board> {
       home_score: status === "scheduled" ? null : home?.score != null ? Number(home.score) : null,
       away_score: status === "scheduled" ? null : away?.score != null ? Number(away.score) : null,
       detail: st.type?.shortDetail ?? null,
+      odds: parseOdds(c.odds?.[0]),
     };
   }
   return out;
@@ -65,6 +69,20 @@ function board(league: string, ymd: string): Promise<Board> {
   const data = fetchBoard(league, ymd).catch(() => ({}) as Board);
   cache.set(key, { at: Date.now(), data });
   return data;
+}
+
+/** Current DraftKings lines by ESPN game id for the days these games are played on. */
+export async function fetchLines(games: { league: string; start_time: string }[]): Promise<Record<string, LiveOdds>> {
+  const days = new Map<string, Promise<Board>>();
+  for (const g of games) {
+    const ymd = easternDate(g.start_time);
+    if (PATH[g.league] && !days.has(`${g.league}:${ymd}`)) days.set(`${g.league}:${ymd}`, board(g.league, ymd));
+  }
+  const out: Record<string, LiveOdds> = {};
+  for (const b of await Promise.all(Array.from(days.values()))) {
+    for (const [id, s] of Object.entries(b)) if (s.odds) out[id] = s.odds;
+  }
+  return out;
 }
 
 function isGame(x: any): boolean {

@@ -20,7 +20,7 @@ const PAGES: { path: string; expect: RegExp; name: string }[] = [
   { name: "research-teams", path: "research/?tab=teams", expect: /Teams/ },
   { name: "research-players", path: "research/?tab=players", expect: /NBA players/ },
   { name: "research-compare", path: "research/?tab=compare", expect: /vs/ },
-  { name: "picks", path: "picks/", expect: /What the model would bet/ },
+  { name: "picks", path: "picks/", expect: /No bets right now|bets? open/ },
   { name: "picks-backtest", path: "picks/?tab=performance", expect: /Graded/ },
   { name: "picks-streaks", path: "picks/?tab=breakdown", expect: /Streaks & splits/ },
   { name: "model", path: "model/", expect: /Model versions/ },
@@ -56,6 +56,17 @@ test("command palette finds a team and navigates", async ({ page }, info) => {
   await teams.getByRole("option", { name: /Oklahoma City Thunder/ }).first().click();
   await expect(page).toHaveURL(/\/teams\/\d+/);
   await expect(page.locator("main")).toContainText("Oklahoma City Thunder");
+});
+
+test("picks page shows a signal, the NBA picks and results that only count bets", async ({ page }) => {
+  await page.goto("picks/");
+  const main = page.locator("main");
+  await expect(main.getByRole("region", { name: "Bet signals" })).toContainText(/No bets right now|bets? open/, { timeout: 20_000 });
+  await expect(main.getByRole("region", { name: "NBA picks" })).toContainText(/NBA picks, game by game/);
+  const results = main.getByRole("region", { name: "Results" });
+  await expect(results).toContainText(/What the page called a bet|No graded bets yet/);
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(wide).toBeLessThanOrEqual(0);
 });
 
 test("theme toggle switches to light and persists", async ({ page }) => {

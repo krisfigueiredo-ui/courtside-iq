@@ -12,7 +12,8 @@ import { TierTag, type PickRow } from "@/components/views/ModelPicksView";
 import { Empty, LiveDot, Panel, PanelHeader, ResultBadge, Skeleton, SourceStamp, Stat, StatStrip } from "@/components/ui/primitives";
 import { useApi } from "@/lib/api";
 import { MARKET_LABEL, american, cn, num, pct, periodLabel, signed, spreadLine, timeShort } from "@/lib/format";
-import { useTicker } from "@/lib/hooks";
+import { useNow, useTicker } from "@/lib/hooks";
+import { isOpen, timeLeft } from "@/lib/signals";
 import { usePrefs } from "@/lib/store";
 import type { BoardRow, PredictionRow, PropProjection } from "@/lib/types";
 
@@ -111,6 +112,12 @@ function CommandCenter() {
   const props = useApi<{ props: PropProjection[] }>(league === "CBB" ? null : "/api/props?league=NBA");
   const { data: ticker } = useTicker(league === "ALL" ? undefined : league);
   const picks = useApi<{ rows: PickRow[]; counts?: Record<string, number> }>(`/api/picks/board${q}`);
+  const now = useNow(30_000)?.getTime() ?? Date.now();
+  const calls = (picks.data?.rows ?? []).filter((r) => r.tier !== "pass" && isOpen(r.game, now));
+  const count = (tier: "bet" | "lean") => {
+    const n = calls.filter((r) => r.tier === tier).length;
+    return `${n} ${tier}${n === 1 ? "" : "s"}`;
+  };
   const setAi = usePrefs((s) => s.setAiOpen);
   useEffect(() => {
     if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("ai") === "1") setAi(true);
@@ -167,32 +174,32 @@ function CommandCenter() {
           <Panel>
             <PanelHeader
               title="Model bets now"
-              eyebrow={picks.data ? `${picks.data.counts?.bet ?? 0} bets · ${picks.data.counts?.lean ?? 0} leans` : undefined}
+              eyebrow={picks.data ? `${count("bet")} · ${count("lean")}` : undefined}
               right={<Link href="/picks" className="text-xs text-muted hover:text-fg">All picks →</Link>}
             />
             <div className="divide-y divide-hair">
-              {(picks.data?.rows ?? [])
-                .filter((r) => r.tier !== "pass")
-                .sort((a, b) => (a.tier === b.tier ? b.ev - a.ev : a.tier === "bet" ? -1 : 1))
+              {[...calls]
+                .sort((a, b) => (a.tier === b.tier ? Date.parse(a.game.start_time) - Date.parse(b.game.start_time) : a.tier === "bet" ? -1 : 1))
                 .slice(0, 8)
                 .map((r) => (
-                  <Link key={r.id} href={`/games/${r.game.id}`} className="grid grid-cols-[44px_minmax(0,1fr)_auto] items-center gap-2 px-3 py-1.5 hover:bg-raised">
+                  <Link key={r.id} href="/picks" className="grid grid-cols-[44px_minmax(0,1fr)_auto] items-center gap-2 px-3 py-1.5 hover:bg-raised">
                     <TierTag tier={r.tier} />
                     <span className="min-w-0">
                       <span className="block truncate text-sm font-medium text-fg">
                         {r.pick} <span className="num font-normal text-muted">{american(r.price)}</span>
                       </span>
-                      <span className="num block truncate text-2xs text-subtle">
-                        {r.game.away.abbr} @ {r.game.home.abbr} · {timeShort(r.game.start_time)} · model {pct(r.model_prob, 0)} vs {pct(r.breakeven, 0)} needed
+                      <span className="block text-xs text-muted">
+                        {r.game.away.abbr} @ {r.game.home.abbr} · before {timeShort(r.game.start_time)} · {timeLeft(r.game.start_time, now)}
                       </span>
                     </span>
-                    <span className="num text-right text-xs text-pos">
-                      {signed(r.ev * 100, 1)}%<span className="block text-2xs text-subtle">{r.stake}u</span>
+                    <span className="num text-right text-xs text-fg-2">
+                      {american(r.worst_price)}
+                      <span className="block text-2xs text-subtle">or better</span>
                     </span>
                   </Link>
                 ))}
-              {picks.data && !(picks.data.rows ?? []).some((r) => r.tier !== "pass") && (
-                <Empty title="No bets right now">Every current forecast is a pass: no edge, or no record of that edge paying. That is a valid answer.</Empty>
+              {picks.data && !calls.length && (
+                <Empty title="No bets right now">Nothing upcoming has both an edge and a record of paying. The picks page shows what the model favors in each NBA game.</Empty>
               )}
               {!picks.data && <Skeleton className="m-3 h-40" />}
             </div>

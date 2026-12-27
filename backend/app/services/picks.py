@@ -86,6 +86,28 @@ def tier_of(league: str, market: str, ev: float, table: dict) -> tuple[str, dict
     return "bet", ev_b, "positive EV and comparable past picks made money"
 
 
+def next_worse_price(price: int) -> int:
+    """The next American price down for the bettor: -110 -> -111, +101 -> +100 -> -101."""
+    return -101 if price == 100 else price - 1
+
+
+def worst_price(league: str, market: str, prob: float, p_push: float, price: int, tier: str, table: dict, max_steps: int = 300) -> int | None:
+    """The worst price at which this pick would still get the same call (None for a pass).
+
+    Every price on the way down is judged by the full tier rule, so the limit also stops where the
+    smaller edge falls into a range whose past picks lost money.
+    """
+    if tier == "pass":
+        return None
+    limit = price
+    for _ in range(max_steps):
+        nxt = next_worse_price(limit)
+        if tier_of(league, market, expected_value(prob, nxt, p_push), table)[0] != tier:
+            break
+        limit = nxt
+    return limit
+
+
 def stamp_tiers(db: Session, table: dict | None = None) -> int:
     """Stamp the tier on live forecasts that do not have one yet (at freeze time, never later)."""
     rows = db.scalars(select(m.Prediction).where(m.Prediction.result == "pending")).all()
@@ -141,6 +163,7 @@ def board(db: Session, league: str | None = None, hours: int = 36) -> dict:
             id=r["id"], game=game_out(db, g), league=r["league"], market=r["market"], group=group_of(r["market"]), selection=r["selection"],
             pick=_pick_text(r, {}), line=r["line"], price=int(r["price"]), model_prob=float(r["predicted_prob"]),
             breakeven=implied_prob(int(r["price"])), ev=float(r["ev"]), tier=tier, reason=why, stake=STAKE[tier],
+            worst_price=worst_price(r["league"], r["market"], float(r["predicted_prob"]), float(r["p_push"]), int(r["price"]), tier, table),
             evidence=ev_b, player_id=None if pd.isna(r["player_id"]) else int(r["player_id"]), player=r["player"],
             model_version=r["model_version"], data_as_of=pd.Timestamp(r["data_as_of"]).isoformat(), mode=r["mode"],
         ))
@@ -148,10 +171,29 @@ def board(db: Session, league: str | None = None, hours: int = 36) -> dict:
     return out
 
 
+def _margin(r: dict) -> float | None:
+    """Final margin from the picked team's side (settlement stores the home team's margin)."""
+    if r["market"] not in ("moneyline", "spread") or pd.isna(r["actual_value"]):
+        return None
+    return float(r["actual_value"]) * (1 if r["selection"] == "home" else -1)
+
+
+def _graded_row(r: dict) -> dict:
+    return dict(id=r["id"], game_id=int(r["game_id"]), date=pd.Timestamp(r["start_time"]).isoformat(), league=r["league"],
+                market=r["market"], group=r["grp"], selection=r["selection"], matchup=f"{r['away']} @ {r['home']}", pick=_pick_text(r, {}),
+                price=int(r["price"]), model_prob=float(r["predicted_prob"]), ev=float(r["ev"]), tier=r.get("tier"), result=r["result"],
+                actual=None if pd.isna(r["actual_value"]) else float(r["actual_value"]), margin=_margin(r),
+                frozen_at=pd.Timestamp(r["data_as_of"]).isoformat())
+
+
 def live_record(db: Session, league: str | None = None) -> dict:
-    """Forward record: official forecasts frozen in real time before tip-off (not backtests)."""
+    """Forward record: official forecasts frozen in real time before tip-off (not backtests).
+
+    `by_kind` splits it by league and market group. In each kind, `bets` counts only forecasts
+    stamped "bet", and `liked` the passes the model gave a positive edge (its unproven picks).
+    """
     df = official_predictions(db, league, include_pending=True)
-    out = dict(start=None, overall=None, by_tier={}, by_market={}, daily=[], recent=[], pending=0)
+    out = dict(start=None, overall=None, by_tier={}, by_market={}, by_kind=[], daily=[], recent=[], recent_bets=[], last_bet=None, pending=0)
     if df.empty:
         return out
     live = df[df["mode"] == "live"]
@@ -168,8 +210,13 @@ def live_record(db: Session, league: str | None = None) -> dict:
         stake = d["tier"].map(STAKE).fillna(1.0) if staked else pd.Series(1.0, index=d.index)
         units = float(sum(profit_units(r, int(pr), st) for r, pr, st in zip(d["result"], d["price"], stake)))
         risked = float(stake.sum())
-        return dict(n=len(d), wins=w, losses=lo, pushes=pu, hit=w / max(1, w + lo), units=units, roi=units / risked if risked else None)
+        need = float(np.mean([implied_prob(int(pr)) for pr in d["price"]])) if len(d) else None
+        return dict(n=len(d), wins=w, losses=lo, pushes=pu, hit=w / max(1, w + lo), need=need, units=units, roi=units / risked if risked else None)
 
+    week = pd.Timestamp(datetime.now(timezone.utc) - timedelta(days=7))
+    for (lg, grp), d in graded.groupby(["league", "grp"]):
+        parts = dict(bets=d[d["tier"] == "bet"], liked=d[(d["tier"] == "pass") & (d["ev"] > 0)], last7=d[d["start_time"] >= week])
+        out["by_kind"].append(dict(league=lg, group=grp, **block(d), **{k: block(v) if len(v) else None for k, v in parts.items()}))
     out["overall"] = block(graded)
     out["by_tier"] = {t: block(d, staked=True) for t, d in graded.groupby(graded["tier"].fillna("untiered"))}
     out["by_market"] = {g: block(d) for g, d in graded.groupby("grp")}
@@ -181,10 +228,9 @@ def live_record(db: Session, league: str | None = None) -> dict:
         cum += b["units"]
         daily.append(dict(date=str(day), **b, cumulative_units=cum))
     out["daily"] = daily
-    rec = graded.sort_values("start_time", ascending=False).head(150)
-    out["recent"] = [dict(id=r["id"], game_id=int(r["game_id"]), date=pd.Timestamp(r["start_time"]).isoformat(), league=r["league"],
-                          market=r["market"], pick=_pick_text(r, {}), price=int(r["price"]), model_prob=float(r["predicted_prob"]),
-                          ev=float(r["ev"]), tier=r.get("tier"), result=r["result"], actual=None if pd.isna(r["actual_value"]) else float(r["actual_value"]),
-                          frozen_at=pd.Timestamp(r["data_as_of"]).isoformat())
-                     for r in rec.to_dict("records")]
+    order = dict(by=["start_time", "id"], ascending=False)
+    out["recent"] = [_graded_row(r) for r in graded.sort_values(**order).head(150).to_dict("records")]
+    out["recent_bets"] = [_graded_row(r) for r in bets.sort_values(**order).head(60).to_dict("records")]
+    last = graded.loc[graded["tier"] == "bet", "start_time"]
+    out["last_bet"] = pd.Timestamp(last.max()).isoformat() if len(last) else None
     return out

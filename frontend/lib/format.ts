@@ -19,6 +19,14 @@ export function dateShort(iso: string | null | undefined) {
   if (!iso) return "—";
   return new Date(iso).toLocaleDateString([], { month: "short", day: "numeric" });
 }
+/** "Today", "Tomorrow" or "Dec 29", on the reader's own calendar. */
+export function dayName(iso: string, now: number) {
+  const day = (t: number) => new Date(t).toDateString();
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const d = day(Date.parse(iso));
+  return d === day(now) ? "Today" : d === tomorrow.toDateString() ? "Tomorrow" : dateShort(iso);
+}
 export function dateTime(iso: string | null | undefined) {
   if (!iso) return "—";
   return new Date(iso).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });

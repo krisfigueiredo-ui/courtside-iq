@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { american, num, pct, periodLabel, signed, spreadLine } from "@/lib/format";
+import { american, dayName, num, pct, periodLabel, signed, spreadLine } from "@/lib/format";
 
 describe("format helpers", () => {
   it("formats probabilities and numbers", () => {
@@ -16,6 +16,12 @@ describe("format helpers", () => {
     expect(spreadLine(-5.5)).toBe("-5.5");
     expect(spreadLine(3)).toBe("+3.0");
     expect(spreadLine(0)).toBe("PK");
+  });
+  it("names the day of a game", () => {
+    const now = new Date(2026, 11, 31, 22, 0).getTime();
+    expect(dayName(new Date(2026, 11, 31, 23, 30).toISOString(), now)).toBe("Today");
+    expect(dayName(new Date(2027, 0, 1, 0, 30).toISOString(), now)).toBe("Tomorrow");
+    expect(dayName(new Date(2027, 0, 2, 12, 0).toISOString(), now)).toBe("Jan 2");
   });
   it("labels game periods per league", () => {
     expect(periodLabel("NBA", 3, "5:12", "live")).toBe("Q3 5:12");
