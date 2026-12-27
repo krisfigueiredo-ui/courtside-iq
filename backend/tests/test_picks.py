@@ -6,7 +6,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app import models as m
 from app.db import Base
-from app.services import ledger, picks
+from app.services import ledger, picks, projections
 
 
 def test_tier_rules():
@@ -88,6 +88,51 @@ def test_worst_price_crosses_even_money_and_never_beats_the_posted_price():
     assert picks.worst_price("NBA", "prop_pts", 0.58, 0.0, -113, "pass", table) is None
 
 
+def test_lopsided_prices_and_chance_sides_are_never_calls():
+    table = {("CBB", "moneyline", "2-5%"): dict(n=272, wins=155, losses=117, roi=0.094)}
+    assert [picks.near_even(p) for p in (-150, -110, 100, 150)] == [True] * 4
+    assert [picks.near_even(p) for p in (-4000, -151, 151)] == [False] * 3
+    assert picks.tier_of("CBB", "moneyline", 0.03, table, price=-150)[0] == "bet"
+    assert picks.tier_of("CBB", "moneyline", 0.03, table, price=-4000)[0] == "pass"
+    # a fitted weight of zero means the side is the market line plus simulation noise
+    assert picks.tier_of("CBB", "moneyline", 0.03, table, price=-110, weight=0.0)[0] == "pass"
+    assert picks.tier_of("NBA", "spread", 0.01, {}, price=-105, weight=0.0)[0] == "pass"
+    assert picks.tier_of("NBA", "spread", 0.01, {}, price=-105, weight=0.05)[0] == "pass"
+    assert picks.tier_of("NBA", "spread", 0.01, {}, price=-105, weight=0.175)[0] == "lean"
+    assert picks.tier_of("NBA", "spread", 0.01, {}, price=-105, weight=None)[0] == "lean"
+    # the price limit never goes past the near-even range
+    assert picks.worst_price("CBB", "moneyline", 0.62, 0.0, -148, "bet", {("CBB", "moneyline", "2-5%"): table[("CBB", "moneyline", "2-5%")]}) == -150
+
+
+def test_model_weight_comes_from_the_version_that_made_the_forecast():
+    metrics = dict(market_blend=dict(fit=dict(w_margin=0.0, w_total=0.175)))
+    assert picks.weight_in(metrics, "spread") == 0.0 and picks.weight_in(metrics, "moneyline") == 0.0
+    assert picks.weight_in(metrics, "total") == 0.175
+    assert picks.weight_in(metrics, "prop_pts") is None and picks.weight_in({}, "spread") is None
+
+
+def test_projection_side_is_read_from_the_projection_not_the_archived_pick():
+    side = projections.side
+    # Miami favoured by 10.5, projected to win by 3.9: the projection is on the visitors
+    assert side("spread", "home", -10.5, 3.9) == dict(selection="away", line=10.5, gap=6.6)
+    assert side("spread", "away", 10.5, 3.9) == dict(selection="away", line=10.5, gap=6.6)
+    assert side("spread", "home", -3.5, 6.0) == dict(selection="home", line=-3.5, gap=2.5)
+    assert side("total", "over", 227.5, 224.4) == dict(selection="under", line=227.5, gap=3.1)
+    assert side("prop_pts", "under", 20.5, 23.4) == dict(selection="over", line=20.5, gap=2.9)
+    assert side("moneyline", "home", None, -2.0) == dict(selection="away", line=None, gap=2.0)
+    assert side("total", "over", 220.5, 220.5) is None and side("total", "over", 220.5, None) is None
+
+
+def test_projection_side_is_graded_on_the_final():
+    grade = projections.grade
+    assert grade("spread", dict(selection="away", line=10.5, gap=1), 9.0) == "win"
+    assert grade("spread", dict(selection="home", line=-10.5, gap=1), 9.0) == "loss"
+    assert grade("spread", dict(selection="home", line=-9.0, gap=1), 9.0) == "push"
+    assert grade("total", dict(selection="under", line=227.5, gap=1), 221.0) == "win"
+    assert grade("prop_reb", dict(selection="over", line=4.5, gap=1), 4.0) == "loss"
+    assert grade("moneyline", dict(selection="away", line=None, gap=1), -3.0) == "win"
+
+
 def test_live_record_separates_bets_from_passes_by_league_and_market():
     from app.services import seed
 
@@ -130,6 +175,9 @@ def test_live_record_separates_bets_from_passes_by_league_and_market():
     assert (nba["last7"]["wins"], nba["last7"]["losses"]) == (1, 0)
     assert [r["tier"] for r in rec["recent_bets"]] == ["bet", "bet"] and rec["recent_bets"][0]["result"] == "win"
     assert rec["last_bet"] == rec["recent_bets"][0]["date"]
+    pr = {(k["league"], k["group"]): k["projection"] for k in rec["by_kind"]}
+    assert (pr[("CBB", "total")]["wins"], pr[("CBB", "total")]["losses"]) == (1, 1)  # projected 1.0: under 145.5 twice
+    assert {r["pick"].split()[0] for r in rec["recent_projections"] if r["group"] == "total"} == {"Under"}
     ml = next(r for r in rec["recent"] if r["market"] == "moneyline" and r["selection"] == "away")
     assert ml["margin"] == 22.0  # from the picked team's side, not the home team's
     assert picks.live_record(db, "NBA")["recent_bets"] == [] and picks.live_record(db, "NBA")["last_bet"] is None
@@ -141,5 +189,8 @@ def test_picks_endpoints(client, trained):
     for r in b.json()["rows"][:10]:
         assert r["tier"] in ("bet", "lean", "pass") and 0 < r["breakeven"] < 1 and r["stake"] in (0.0, 0.5, 1.0)
         assert (r["worst_price"] is None) == (r["tier"] == "pass")
+        assert r["tier"] == "pass" or r["near_even"]
+        if r["projection"]:
+            assert r["projection"]["gap"] > 0 and r["projection"]["pick"]
     rec = client.get("/api/picks/record")
-    assert rec.status_code == 200 and {"by_tier", "by_kind", "recent_bets", "last_bet"} <= set(rec.json())
+    assert rec.status_code == 200 and {"by_tier", "by_kind", "recent_bets", "recent_projections", "last_bet"} <= set(rec.json())

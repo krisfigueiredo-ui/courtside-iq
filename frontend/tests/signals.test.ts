@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { fetchLines } from "@/lib/espn-live";
-import { checkLine, isOpen, parseOdds, priceWorse, timeLeft } from "@/lib/signals";
+import { checkLine, isNearEven, isOpen, parseOdds, priceWorse, timeLeft } from "@/lib/signals";
 
 // Shape and numbers from ESPN's scoreboard for ATL @ SA, Dec 27 2026 (DraftKings), trimmed.
 const ODDS = {
@@ -17,6 +17,13 @@ const now = parseOdds(ODDS);
 const pick = (o: object) => ({ market: "total", selection: "over", line: 218.5, price: -108, worst_price: -112, ...o });
 
 afterEach(() => vi.restoreAllMocks());
+
+describe("isNearEven", () => {
+  it("keeps -150 to +150 and drops missing prices", () => {
+    expect([-150, -110, 100, 150].every(isNearEven)).toBe(true);
+    expect([-4000, -151, 151, null, undefined].some(isNearEven)).toBe(false);
+  });
+});
 
 describe("parseOdds", () => {
   it("reads the current line, never the opening one", () => {

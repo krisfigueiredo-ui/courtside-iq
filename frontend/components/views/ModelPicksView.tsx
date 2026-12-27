@@ -1,24 +1,30 @@
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
-import { createColumnHelper } from "@tanstack/react-table";
 import { ChevronDown } from "lucide-react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useMemo, useState } from "react";
 
 import { C, EChart, baseAxis, tooltip } from "@/components/charts/EChart";
 import { TeamCrest } from "@/components/identity/identity";
-import { DataTable } from "@/components/ui/DataTable";
-import { Badge, Empty, ErrorState, Panel, ResultBadge, Segmented, Skeleton, Tip } from "@/components/ui/primitives";
+import { Badge, Empty, ErrorState, Panel, ResultBadge, Segmented, Skeleton } from "@/components/ui/primitives";
 import { BASE_PATH, REPO_URL, STATIC, useApi } from "@/lib/api";
 import { fetchLines } from "@/lib/espn-live";
-import { ago, american, cn, dateShort, dayName, pct, signed, timeShort } from "@/lib/format";
+import { ago, american, cn, dateShort, dayName, num, pct, signed, timeShort } from "@/lib/format";
 import { useNow } from "@/lib/hooks";
-import { checkLine, isOpen, timeLeft, type LineCheck } from "@/lib/signals";
+import { checkLine, isNearEven, isOpen, timeLeft, type LineCheck } from "@/lib/signals";
 import { usePrefs } from "@/lib/store";
 import type { Game } from "@/lib/types";
 
+/** The side of the line the model's own projection is on, before it is blended with the market. */
+interface Projection {
+  value: number;
+  selection: string;
+  line: number | null;
+  gap: number;
+  pick: string;
+  price: number | null;
+}
 export interface PickRow {
   id: string;
   game: Game;
@@ -29,6 +35,9 @@ export interface PickRow {
   pick: string;
   line: number | null;
   price: number;
+  /** Priced between -150 and +150. */
+  near_even: boolean;
+  projection: Projection | null;
   /** Worst price that still earns the same call; null for a pass. */
   worst_price: number | null;
   model_prob: number;
@@ -55,7 +64,7 @@ interface Kind extends Block {
   group: string;
   bets: Block | null;
   liked: Block | null;
-  last7: Block | null;
+  projection: { wins: number; losses: number; hit: number; need: number } | null;
 }
 interface GradedRow {
   id: string;
@@ -71,87 +80,24 @@ interface GradedRow {
   actual: number | null;
   margin: number | null;
 }
+interface ProjectionRow extends GradedRow {
+  projection: number;
+}
 interface LiveRecordData {
   start: string | null;
   by_tier: Record<string, Block>;
   by_kind: Kind[];
   daily: { date: string; units: number; cumulative_units: number }[];
-  recent: GradedRow[];
+  recent_projections: ProjectionRow[];
   recent_bets: GradedRow[];
   last_bet: string | null;
   pending: number;
 }
 
-const GROUP_LABEL: Record<string, string> = { moneyline: "Moneyline", spread: "Spread", total: "Total", h1_total: "1H total", team_total: "Team total", props: "Player prop" };
-
 export function TierTag({ tier }: { tier: string }) {
   if (tier === "bet") return <Badge className="bg-accent text-accent-fg uppercase tracking-wide">Bet</Badge>;
   if (tier === "lean") return <Badge tone="volt" className="uppercase tracking-wide">Lean</Badge>;
   return <Badge className="uppercase tracking-wide">No bet</Badge>;
-}
-
-function Evidence({ e }: { e: PickRow["evidence"] }) {
-  if (!e) return <span className="text-subtle">no comparable picks yet</span>;
-  return (
-    <Tip content={`Past official forecasts in the same league, market and EV range: ${e.wins}-${e.losses}, hit ${pct(e.hit, 1)} (95% CI ${pct(e.hit_ci?.[0], 0)}–${pct(e.hit_ci?.[1], 0)}), flat-stake ROI ${e.roi == null ? "–" : `${(e.roi * 100).toFixed(1)}%`}.`}>
-      <span className="num">
-        {e.wins}-{e.losses} · <span className={(e.roi ?? 0) > 0 ? "text-pos" : "text-neg"}>{e.roi == null ? "–" : `${e.roi >= 0 ? "+" : ""}${(e.roi * 100).toFixed(1)}%`}</span>
-      </span>
-    </Tip>
-  );
-}
-
-const c = createColumnHelper<PickRow>();
-
-/** Today's model picks with stake and the evidence behind each tier. */
-export function PicksBoard({ rows, compact }: { rows: PickRow[]; compact?: boolean }) {
-  const router = useRouter();
-  const cols = [
-    c.accessor("tier", { header: "Call", sortingFn: (a, b) => ["pass", "lean", "bet"].indexOf(a.original.tier) - ["pass", "lean", "bet"].indexOf(b.original.tier), cell: ({ getValue }) => <TierTag tier={getValue()} /> }),
-    c.accessor("pick", {
-      header: "Pick",
-      meta: { pin: true },
-      cell: ({ row }) => (
-        <span className="flex min-w-0 items-center gap-2">
-          <TeamCrest team={row.original.game.away} size={16} />
-          <span className={cn("truncate", row.original.tier === "pass" ? "text-muted" : "font-medium text-fg")}>{row.original.pick}</span>
-        </span>
-      ),
-    }),
-    c.accessor((r) => r.price, { id: "price", header: "Price", meta: { align: "right" }, cell: ({ getValue }) => american(getValue()) }),
-    c.accessor((r) => `${r.game.away.abbr} @ ${r.game.home.abbr}`, {
-      id: "game",
-      header: "Game",
-      cell: ({ row }) => (
-        <span className="num text-xs text-muted">
-          {row.original.game.away.abbr} @ {row.original.game.home.abbr} · {timeShort(row.original.game.start_time)}
-        </span>
-      ),
-    }),
-    c.accessor((r) => GROUP_LABEL[r.group] ?? r.group, { id: "market", header: "Market", meta: { filter: "select", label: "markets" } }),
-    c.accessor("model_prob", { header: "Model", meta: { align: "right" }, cell: ({ getValue }) => pct(getValue(), 1) }),
-    c.accessor("breakeven", { header: "Needs", meta: { align: "right" }, cell: ({ getValue }) => <span className="text-muted">{pct(getValue(), 1)}</span> }),
-    c.accessor("ev", { header: "EV", meta: { align: "right" }, cell: ({ getValue }) => <span className={getValue() > 0 ? "text-pos" : "text-muted"}>{signed(getValue() * 100, 1)}%</span> }),
-    c.accessor("stake", { header: "Stake", meta: { align: "right" }, cell: ({ getValue }) => (getValue() ? `${getValue()}u` : <span className="text-subtle">–</span>) }),
-    ...(compact
-      ? []
-      : [
-          c.accessor((r) => r.evidence?.roi ?? -9, { id: "evidence", header: "Similar past picks", cell: ({ row }) => <Evidence e={row.original.evidence} /> }),
-          c.accessor("reason", { header: "Why", enableSorting: false, cell: ({ getValue }) => <span className="text-xs text-muted">{getValue()}</span> }),
-        ]),
-  ];
-  return (
-    <DataTable
-      data={rows}
-      columns={cols as any}
-      pageSize={compact ? 8 : 40}
-      searchable={!compact}
-      initialSort={[{ id: "tier", desc: true }, { id: "ev", desc: true }]}
-      onRowClick={(r) => router.push(`/games/${r.game.id}`)}
-      minWidth={compact ? 640 : 1080}
-      rowClassName={(r) => (r.tier === "bet" ? "bg-accent/[0.04]" : undefined)}
-    />
-  );
 }
 
 const units = (u: number) => `${signed(u, 1)} units`;
@@ -184,7 +130,7 @@ const Section = ({ title, children, right }: { title: string; children?: React.R
 /** One call: when it closes, what to take, the worst price to accept and what the line is now. */
 export function SignalRow({ r, check, now }: { r: PickRow; check?: LineCheck; now: number }) {
   const moved = check?.state === "moved";
-  const at = (c: LineCheck) => `${c.line != null && c.line !== r.line ? `${r.market === "spread" && c.line> 0 ? "+" : ""}${c.line} at ` : ""}${american(c.price)}`;
+  const at = (c: LineCheck) => `${c.line != null && c.line !== r.line ? `${r.market === "spread" && c.line > 0 ? "+" : ""}${c.line} at ` : ""}${american(c.price)}`;
   return (
     <li className="grid gap-x-5 gap-y-2 border-t border-hair px-4 py-4 sm:grid-cols-[176px_minmax(0,1fr)_auto] sm:items-center sm:px-5">
       <div className="flex items-center gap-3 sm:block">
@@ -218,14 +164,7 @@ function Signals({ rows, rec, now, generatedAt }: { rows: PickRow[]; rec?: LiveR
   const bets = calls.filter((r) => r.tier === "bet");
   const leans = calls.filter((r) => r.tier === "lean");
   const open = bets.filter((r) => checks?.get(r.id)?.state !== "moved");
-  const liked = rows.filter((r) => r.tier === "pass" && r.ev> 0);
-  const pricey = rows.filter((r) => r.tier === "pass" && r.ev <= 0);
-  const top = useMemo(() => {
-    const n = new Map<string, number>();
-    for (const r of liked) n.set(`${r.league}:${r.group}`, (n.get(`${r.league}:${r.group}`) ?? 0) + 1);
-    const key = [...n].sort((a, b) => b[1] - a[1])[0]?.[0];
-    return rec?.by_kind?.find((k) => `${k.league}:${k.group}` === key);
-  }, [liked, rec]);
+  const why = useMemo(() => reasons(rows, rec), [rows, rec]);
   const checked = `${rows.length.toLocaleString()} upcoming lines checked${generatedAt ? ` ${ago(generatedAt)}` : ""}.`;
   return (
     <Panel aria-label="Bet signals">
@@ -246,53 +185,72 @@ function Signals({ rows, rec, now, generatedAt }: { rows: PickRow[]; rec?: LiveR
           <ul>{leans.map((r) => <SignalRow key={r.id} r={r} check={checks?.get(r.id)} now={now} />)}</ul>
         </>
       )}
-      {!bets.length && !!rows.length && (
+      {!bets.length && !!why.length && (
         <dl>
-          {!!liked.length && (
-            <Why n={liked.length} title="The model likes them, but its record says no">
-              {top?.liked
-                ? `Mostly ${kindLabel(top.league, top.group)}. Picks like these won ${pct(top.liked.hit, 1)} and needed ${pct(top.liked.need, 1)} to break even.`
-                : "Past picks of the same kind lost money."}
-            </Why>
-          )}
-          {!!pricey.length && (
-            <Why n={pricey.length} title="The price is too high">
-              The model gives them no edge at the DraftKings price.
-            </Why>
-          )}
+          {why.map((w) => (
+            <div key={w.title} className="grid grid-cols-[56px_minmax(0,1fr)] items-baseline gap-x-3 border-t border-hair px-4 py-3.5 sm:px-5">
+              <dt className="text-[19px] font-semibold text-fg">{w.n.toLocaleString()}</dt>
+              <dd>
+                <span className="block text-[15px] font-medium leading-6 text-fg">{w.title}</span>
+                <span className="block text-[13.5px] leading-5 text-muted">{w.text}</span>
+              </dd>
+            </div>
+          ))}
         </dl>
       )}
     </Panel>
   );
 }
 
-const Why = ({ n, title, children }: { n: number; title: string; children: React.ReactNode }) => (
-  <div className="grid grid-cols-[56px_minmax(0,1fr)] items-baseline gap-x-3 border-t border-hair px-4 py-3.5 sm:px-5">
-    <dt className="text-[19px] font-semibold text-fg">{n.toLocaleString()}</dt>
-    <dd>
-      <span className="block text-[15px] font-medium leading-6 text-fg">{title}</span>
-      <span className="block text-[13.5px] leading-5 text-muted">{children}</span>
-    </dd>
-  </div>
-);
+/** Why nothing qualifies, in the order most lines were ruled out. */
+function reasons(rows: PickRow[], rec?: LiveRecordData): { n: number; title: string; text: string }[] {
+  const passes = rows.filter((r) => r.tier === "pass");
+  const lost = passes.filter((r) => /lost money/.test(r.reason));
+  const liked = (rec?.by_kind ?? []).filter((k) => k.liked && lost.some((r) => r.league === k.league && r.group === k.group)).sort((a, b) => b.liked!.n - a.liked!.n)[0];
+  return [
+    {
+      n: lost.length,
+      title: "The model likes them, but its record says no",
+      text: liked ? `Mostly ${kindLabel(liked.league, liked.group)}. Picks like these won ${pct(liked.liked!.hit, 1)} and needed ${pct(liked.liked!.need, 1)}.` : "Past picks of the same kind lost money.",
+    },
+    { n: passes.filter((r) => /adds nothing/.test(r.reason)).length, title: "The model has nothing to add to the line", text: "In these markets its own numbers have not improved on DraftKings, so its side is a guess." },
+    { n: passes.filter((r) => /no positive/.test(r.reason)).length, title: "The price is too high", text: "The model gives them no edge at the DraftKings price." },
+    { n: passes.filter((r) => /price is outside/.test(r.reason)).length, title: "Too lopsided", text: "Anything beyond −150 or +150 is left out. Only close to even bets count here." },
+  ]
+    .filter((x) => x.n > 0)
+    .sort((a, b) => b.n - a.n);
+}
 
-const GAME_MARKETS = [
-  { group: "moneyline", label: "Winner" },
-  { group: "spread", label: "Spread" },
-  { group: "total", label: "Total" },
-] as const;
-const PROPS_SHOWN = 10;
+const byMargin = (g: Game, homeMargin: number) => (Math.abs(homeMargin) < 0.05 ? "Even" : `${homeMargin > 0 ? g.home.abbr : g.away.abbr} by ${Math.abs(homeMargin).toFixed(1)}`);
+const join = (...x: (string | null | undefined | false)[]) => x.filter(Boolean).join(" · ");
+
+function GameCell({ label, main, sub, strong }: { label: string; main?: string; sub?: string; strong?: boolean }) {
+  return (
+    <div className="min-w-0 self-start lg:self-center">
+      <div className="text-xs text-muted lg:hidden">{label}</div>
+      <div className={cn("truncate text-[13.5px] leading-5", !main ? "text-muted" : strong ? "font-semibold text-accent" : "text-fg")}>{main ?? "No line"}</div>
+      {sub && <div className="text-xs text-muted">{sub}</div>}
+    </div>
+  );
+}
 
 function GameRow({ rows, now }: { rows: PickRow[]; now: number }) {
   const [open, setOpen] = useState(false);
-  const [all, setAll] = useState(false);
   const g = rows[0].game;
-  const props = useMemo(() => rows.filter((r) => r.group === "props").sort((a, b) => b.model_prob - a.model_prob), [rows]);
+  const props = useMemo(() => propSides(rows), [rows]);
   const best = rows.some((r) => r.tier === "bet") ? "bet" : rows.some((r) => r.tier === "lean") ? "lean" : "pass";
+  const of = (group: string) => rows.find((r) => r.group === group);
+  const ml = of("moneyline");
+  const spread = of("spread");
+  const total = of("total");
+  // A call shows the side to take; everything else shows where the model's own number sits.
+  const shown = (r?: PickRow) => (r && r.tier !== "pass" ? { pick: r.pick, price: r.price } : r?.projection);
+  const [w, sp, t] = [shown(ml), shown(spread), shown(total)];
+  const price = (x?: { price: number | null } | null) => (isNearEven(x?.price) ? american(x.price) : null); // it can drift out of range after the pick
   return (
     <li className="border-t border-hair">
-      <div className="grid grid-cols-3 items-center gap-x-4 gap-y-2.5 px-4 py-3 sm:px-5 lg:grid-cols-[132px_minmax(0,1fr)_112px_112px_112px_148px]">
-        <div className="col-span-1 lg:col-auto">
+      <div className={cn("grid grid-cols-3 items-center gap-x-4 gap-y-2.5 px-4 py-3 sm:px-5", GAME_GRID)}>
+        <div>
           <div className="text-[13.5px] font-medium leading-5 text-fg">{timeShort(g.start_time)}</div>
           <div className="text-xs text-muted">{timeLeft(g.start_time, now)}</div>
         </div>
@@ -303,20 +261,9 @@ function GameRow({ rows, now }: { rows: PickRow[]; now: number }) {
           <TeamCrest team={g.home} size={20} />
           {g.home.abbr}
         </Link>
-        {GAME_MARKETS.map(({ group, label }) => {
-          const r = rows.find((x) => x.group === group);
-          return (
-            <div key={group} className="min-w-0">
-              <div className="text-xs text-muted lg:hidden">{label}</div>
-              <div className={cn("truncate text-[13.5px] leading-5", r?.tier === "bet" ? "font-semibold text-accent" : "text-fg")}>{r ? r.pick.replace(/ to win$/, "") : <span className="text-muted">No line</span>}</div>
-              {r && (
-                <div className="text-xs text-muted">
-                  {american(r.price)} · {pct(r.model_prob, 0)}
-                </div>
-              )}
-            </div>
-          );
-        })}
+        <GameCell label="Spread" main={sp?.pick} sub={join(spread?.projection && byMargin(g, spread.projection.value), price(sp))} strong={spread?.tier === "bet"} />
+        <GameCell label="Total" main={t?.pick} sub={join(total?.projection && num(total.projection.value, 1), price(t))} strong={total?.tier === "bet"} />
+        <GameCell label="Winner" main={ml && !ml.near_even ? "Not close" : w?.pick.replace(/ to win$/, "")} sub={(ml?.near_even && price(w)) || undefined} strong={ml?.tier === "bet"} />
         <div className="col-span-3 flex items-center justify-between gap-3 lg:col-auto lg:justify-end">
           <TierTag tier={best} />
           {!!props.length && (
@@ -325,7 +272,7 @@ function GameRow({ rows, now }: { rows: PickRow[]; now: number }) {
               aria-expanded={open}
               onClick={() => setOpen(!open)}
               className="-my-1 inline-flex items-center gap-1 rounded py-1 text-[13px] font-medium text-fg-2 hover:text-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
-           >
+            >
               {props.length} {props.length === 1 ? "prop" : "props"}
               <ChevronDown aria-hidden className={cn("h-4 w-4 transition-transform", open && "rotate-180")} />
             </button>
@@ -333,75 +280,54 @@ function GameRow({ rows, now }: { rows: PickRow[]; now: number }) {
         </div>
       </div>
       {open && (
-        <div className="bg-raised px-4 py-3 sm:px-5">
-          <table className="w-full text-[13.5px]">
-            <caption className="sr-only">
-              Player prop picks for {g.away.abbr} at {g.home.abbr}, most confident first
-            </caption>
-            <thead className="text-xs text-muted">
-              <tr className="[&>th]:pb-1.5 [&>th]:font-normal">
-                <th className="text-left">Pick</th>
-                <th className="text-right">Price</th>
-                <th className="text-right">Model</th>
-                <th className="text-right">Needs</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(all ? props : props.slice(0, PROPS_SHOWN)).map((r) => (
-                <tr key={r.id} className="[&>td]:border-t [&>td]:border-hair [&>td]:py-1.5">
-                  <td className={cn("pr-3", r.tier === "bet" ? "font-semibold text-accent" : "text-fg")}>{r.pick}</td>
-                  <td className="w-16 text-right text-fg-2">{american(r.price)}</td>
-                  <td className="w-16 text-right text-fg">{pct(r.model_prob, 0)}</td>
-                  <td className="w-16 text-right text-muted">{pct(r.breakeven, 0)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {props.length> PROPS_SHOWN && (
-            <button type="button" onClick={() => setAll(!all)} className="mt-2 text-[13px] font-medium text-fg-2 underline decoration-edge underline-offset-2 hover:text-fg">
-              {all ? "Show fewer" : `Show all ${props.length}`}
-            </button>
-          )}
+        <div className="bg-raised">
+          <PropTable rows={props} />
         </div>
       )}
     </li>
   );
 }
+const GAME_GRID = "lg:grid-cols-[112px_minmax(0,1fr)_132px_120px_96px_148px]";
 
-/** What the model picks in every upcoming game, bet or not, with that league's record up front. */
+const sideRecord = (rec: LiveRecordData | undefined, league: string, group: string) => rec?.by_kind?.find((k) => k.league === league && k.group === group)?.projection ?? null;
+
+/** Where the model's own numbers sit against every upcoming line, with their record up front. */
 function GamePicks({ league, rows, rec, now }: { league: "NBA" | "CBB"; rows: PickRow[]; rec?: LiveRecordData; now: number }) {
+  const [all, setAll] = useState(false);
   const games = useMemo(() => {
     const m = new Map<number, PickRow[]>();
     for (const r of rows) if (r.league === league) m.set(r.game.id, [...(m.get(r.game.id) ?? []), r]);
     return [...m.values()].sort((a, b) => Date.parse(a[0].game.start_time) - Date.parse(b[0].game.start_time));
   }, [rows, league]);
-  const kinds = (rec?.by_kind ?? []).filter((k) => k.league === league);
-  const sum = (f: (k: Kind) => number) => kinds.reduce((a, k) => a + f(k), 0);
-  const n = sum((k) => k.wins + k.losses);
-  const profit = sum((k) => k.units);
+  const parts = (["spread", "total", "moneyline"] as const).flatMap((group) => {
+    const r = sideRecord(rec, league, group);
+    return r ? [`${r.wins}–${r.losses} on ${group === "moneyline" ? "close winners" : KIND_LABEL[group]}`] : [];
+  });
+  const lines = games.flat().filter((r) => r.group === "spread" || r.group === "total");
+  const barred = lines.length > 0 && lines.every((r) => /adds nothing/.test(r.reason));
   return (
     <Panel aria-label={`${LEAGUE_LABEL[league]} picks`}>
-      <Section title={`${LEAGUE_LABEL[league]} picks, game by game`}>
-        The side the model favors in every game.{" "}
-        {n
-          ? `${LEAGUE_LABEL[league]} picks have won ${pct(sum((k) => k.wins) / n, 1)} and needed ${pct(sum((k) => (k.need ?? 0) * k.n) / sum((k) => k.n), 1)}, so betting them all would have ${profit < 0 ? "lost" : "made"} ${Math.abs(Math.round(profit)).toLocaleString()} units. Only picks marked Bet come from a group with a winning record.`
-          : "Only picks marked Bet come from a group with a winning record."}
+      <Section title={`${LEAGUE_LABEL[league]} spreads, totals and close winners`}>
+        The side of the line the model&apos;s own projection is on, with the projection and the price underneath.
+        {parts.length ? ` So far that side is ${parts.join(", ")}. Spreads and totals need about 52.4% to break even.` : ""}
+        {barred ? ` The model's ${LEAGUE_LABEL[league]} numbers have not beaten the DraftKings line, so none of these is a bet.` : " Follow the Bet tag, not the projection alone."}
       </Section>
       {games.length ? (
         <>
-          <div aria-hidden className="hidden grid-cols-[132px_minmax(0,1fr)_112px_112px_112px_148px] gap-x-4 border-t border-hair px-5 py-2 text-xs text-muted lg:grid">
+          <div aria-hidden className={cn("hidden gap-x-4 border-t border-hair px-5 py-2 text-xs text-muted lg:grid", GAME_GRID)}>
             <span>Tip-off</span>
             <span>Game</span>
-            {GAME_MARKETS.map((m) => (
-              <span key={m.group}>{m.label}</span>
-            ))}
+            <span>Spread</span>
+            <span>Total</span>
+            <span>Winner</span>
             <span />
           </div>
           <ul>
-            {games.map((g) => (
+            {(all ? games : games.slice(0, 16)).map((g) => (
               <GameRow key={g[0].game.id} rows={g} now={now} />
             ))}
           </ul>
+          {games.length > 16 && <MoreButton open={all} n={games.length} onClick={() => setAll(!all)} />}
         </>
       ) : (
         <Empty title={`No upcoming ${LEAGUE_LABEL[league]} games with lines yet`}>Picks appear once DraftKings posts lines, inside 30 hours of tip-off.</Empty>
@@ -410,7 +336,86 @@ function GamePicks({ league, rows, rec, now }: { league: "NBA" | "CBB"; rows: Pi
   );
 }
 
-const wl = (b: Block | null) => (b ? `${b.wins.toLocaleString()}–${b.losses.toLocaleString()}` : "–");
+const MoreButton = ({ open, n, onClick }: { open: boolean; n: number; onClick: () => void }) => (
+  <button type="button" onClick={onClick} className="w-full border-t border-hair px-4 py-3 text-left text-[13px] font-medium text-fg-2 hover:text-fg sm:px-5">
+    {open ? "Show fewer" : `Show all ${n.toLocaleString()}`}
+  </button>
+);
+
+type PropRow = PickRow & { projection: Projection };
+/** Props with a near-even price on the projection's side, widest gap for the size of the line first. */
+function propSides(rows: PickRow[]): PropRow[] {
+  const size = (r: PropRow) => r.projection.gap / Math.max(1.5, r.line ?? 0);
+  return rows.filter((r): r is PropRow => r.group === "props" && isNearEven(r.projection?.price)).sort((a, b) => size(b) - size(a));
+}
+
+const PROPS_SHOWN = 12;
+function PropTable({ rows, games }: { rows: PropRow[]; games?: boolean }) {
+  const [all, setAll] = useState(false);
+  return (
+    <>
+      <table className="w-full text-[13.5px]">
+        <thead className="text-xs text-muted">
+          <tr className="[&>th]:border-t [&>th]:border-hair [&>th]:px-2 [&>th]:py-2 [&>th]:text-right [&>th]:font-normal">
+            <th className="!pl-4 !text-left sm:!pl-5">Prop</th>
+            <th>Projection</th>
+            <th className="hidden sm:table-cell">Line</th>
+            <th className="!pr-4 sm:!pr-5">Price</th>
+          </tr>
+        </thead>
+        <tbody>
+          {(all ? rows : rows.slice(0, PROPS_SHOWN)).map((r) => (
+            <tr key={r.id} className="[&>td]:border-t [&>td]:border-hair [&>td]:px-2 [&>td]:py-2 [&>td]:text-right">
+              <td className="!pl-4 !text-left text-fg sm:!pl-5">
+                {r.projection.pick}
+                {games && (
+                  <span className="block text-xs text-muted">
+                    {r.game.away.abbr} at {r.game.home.abbr}, {timeShort(r.game.start_time)}
+                  </span>
+                )}
+              </td>
+              <td className="font-medium text-fg">{num(r.projection.value, 1)}</td>
+              <td className="hidden text-muted sm:table-cell">{num(r.line, 1)}</td>
+              <td className="!pr-4 text-fg-2 sm:!pr-5">{american(r.projection.price)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {rows.length > PROPS_SHOWN && <MoreButton open={all} n={rows.length} onClick={() => setAll(!all)} />}
+    </>
+  );
+}
+
+const STATS = [
+  { value: "all", label: "All" },
+  { value: "prop_pts", label: "Points" },
+  { value: "prop_reb", label: "Rebounds" },
+  { value: "prop_ast", label: "Assists" },
+  { value: "prop_fg3m", label: "Threes" },
+  { value: "prop_pra", label: "Combined" },
+];
+function Props({ rows, rec }: { rows: PickRow[]; rec?: LiveRecordData }) {
+  const [stat, setStat] = useState("all");
+  const sides = useMemo(() => propSides(rows), [rows]);
+  const shown = useMemo(() => {
+    if (stat !== "all") return sides.filter((r) => r.market === stat);
+    const seen = new Set<string | null>(); // one prop per player, so a single player doesn't fill the list
+    return sides.filter((r) => !seen.has(r.player) && seen.add(r.player));
+  }, [sides, stat]);
+  const r = sideRecord(rec, "NBA", "props");
+  if (!sides.length) return null;
+  return (
+    <Panel aria-label="Player props">
+      <Section title="Player props against the model's projection" right={<Segmented size="sm" label="Stat" value={stat} onChange={setStat} options={STATS} />}>
+        Widest gaps first, near-even prices only.
+        {r ? ` The projection's side has won ${pct(r.hit, 1)} of ${(r.wins + r.losses).toLocaleString()} props and needed about ${pct(r.need, 1)}${r.hit < r.need ? ", so a wide gap alone is not a reason to bet" : ""}.` : ""}
+      </Section>
+      {shown.length ? <PropTable key={stat} rows={shown} games /> : <Empty title="No near-even props for this stat right now" />}
+    </Panel>
+  );
+}
+
+const wl = (b: { wins: number; losses: number } | null) => (b ? `${b.wins.toLocaleString()}–${b.losses.toLocaleString()}` : "–");
 const tone = (u: number) => (u>= 0 ? "text-pos" : "text-neg");
 
 function RecordByKind({ rec }: { rec: LiveRecordData }) {
@@ -420,18 +425,16 @@ function RecordByKind({ rec }: { rec: LiveRecordData }) {
   const line = [bet && `Bets are ${wl(bet)}, ${units(bet.units)}.`, lean && `Leans are ${wl(lean)}, ${units(lean.units)}.`].filter(Boolean).join(" ");
   return (
     <Panel aria-label="Record">
-      <Section title={`Record since ${dateShort(rec.start)}`}>{line} Every pick was saved before tip-off. Profit is one unit on each pick.</Section>
+      <Section title={`Record since ${dateShort(rec.start)}`}>{line} Every pick was saved before tip-off. Only prices from −150 to +150 count in the projection columns.</Section>
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[640px] text-[13.5px]">
+        <table className="w-full min-w-[520px] text-[13.5px]">
           <thead className="text-xs text-muted">
             <tr className="[&>th]:border-t [&>th]:border-hair [&>th]:px-3 [&>th]:py-2 [&>th]:text-right [&>th]:font-normal">
               <th className="!pl-4 !text-left sm:!pl-5">Kind of pick</th>
               <th>Called a bet</th>
-              <th>All picks</th>
+              <th>Projection&apos;s side</th>
               <th>Won</th>
-              <th>Needed</th>
-              <th>Profit, all picks</th>
-              <th className="!pr-4 sm:!pr-5">Last 7 days</th>
+              <th className="!pr-4 sm:!pr-5">Needed</th>
             </tr>
           </thead>
           <tbody>
@@ -447,13 +450,9 @@ function RecordByKind({ rec }: { rec: LiveRecordData }) {
                     <span className="text-muted">Never</span>
                   )}
                 </td>
-                <td className="text-fg-2">{wl(k)}</td>
-                <td className="text-fg">{pct(k.hit, 1)}</td>
-                <td className="text-muted">{pct(k.need, 1)}</td>
-                <td className={cn(tone(k.units))}>{signed(k.units, 1)}</td>
-                <td className="!pr-4 text-fg-2 sm:!pr-5">
-                  {wl(k.last7)} {k.last7 && <span className={tone(k.last7.units)}>{signed(k.last7.units, 1)}</span>}
-                </td>
+                <td className="text-fg-2">{wl(k.projection)}</td>
+                <td className="text-fg">{pct(k.projection?.hit, 1)}</td>
+                <td className="!pr-4 text-muted sm:!pr-5">{pct(k.projection?.need, 1)}</td>
               </tr>
             ))}
           </tbody>
@@ -497,9 +496,9 @@ function RecordByKind({ rec }: { rec: LiveRecordData }) {
 const finalText = (r: GradedRow) => (r.margin != null ? (r.margin === 0 ? "Tied" : `${r.margin> 0 ? "Won" : "Lost"} by ${Math.abs(r.margin)}`) : r.actual != null ? `Finished at ${r.actual}` : "–");
 
 function Results({ rec }: { rec: LiveRecordData }) {
-  const [show, setShow] = useState<"bets" | "picks">("bets");
+  const [show, setShow] = useState<"bets" | "projections">("bets");
   const [all, setAll] = useState(false);
-  const rows = show === "bets" ? rec.recent_bets ?? [] : (rec.recent ?? []).filter((r) => r.tier === "pass");
+  const rows: (GradedRow & { projection?: number })[] = (show === "bets" ? rec.recent_bets : rec.recent_projections) ?? [];
   return (
     <Panel aria-label="Results">
       <Section
@@ -514,17 +513,17 @@ function Results({ rec }: { rec: LiveRecordData }) {
             }}
             options={[
               { value: "bets", label: "Bets and leans" },
-              { value: "picks", label: "Picks that weren't bets" },
+              { value: "projections", label: "Projections" },
             ]}
           />
         }
      >
-        {show === "bets" ? "What the page called a bet or a lean, newest first." : "The model's side in games it did not call a bet. These don't count toward the bet record."}
+        {show === "bets" ? "What the page called a bet or a lean, newest first." : "How the side of the line each projection was on turned out. These are not bets."}
       </Section>
       {rows.length ? (
         <ul>
           {(all ? rows : rows.slice(0, 12)).map((r) => (
-            <li key={r.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 border-t border-hair px-4 py-2.5 sm:grid-cols-[64px_minmax(0,1fr)_132px_64px_72px] sm:px-5">
+            <li key={r.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 border-t border-hair px-4 py-2.5 sm:grid-cols-[64px_minmax(0,1fr)_212px_64px_72px] sm:px-5">
               <span className="hidden text-[13px] text-muted sm:block">{dateShort(r.date)}</span>
               <Link href={`/games/${r.game_id}`} className="min-w-0 text-[14px] leading-5 text-fg hover:underline">
                 {r.pick} <span className="text-[13px] text-muted">{r.matchup}{r.tier === "lean" ? " · lean" : ""}</span>
@@ -532,8 +531,9 @@ function Results({ rec }: { rec: LiveRecordData }) {
               <span className="order-3 text-[13px] text-muted sm:order-none sm:text-right">
                 <span className="sm:hidden">{dateShort(r.date)} · </span>
                 {finalText(r)}
+                {r.projection != null && r.margin == null && `, projected ${num(r.projection, 1)}`}
               </span>
-              <span className="hidden text-right text-[13px] text-fg-2 sm:block">{american(r.price)}</span>
+              <span className="hidden text-right text-[13px] text-fg-2 sm:block">{show === "bets" ? american(r.price) : ""}</span>
               <span className="text-right">{show === "bets" ? <ResultBadge result={r.result} /> : <span className="text-[13px] text-muted">{r.result === "win" ? "Right" : r.result === "loss" ? "Wrong" : "Push"}</span>}</span>
             </li>
           ))}
@@ -546,19 +546,6 @@ function Results({ rec }: { rec: LiveRecordData }) {
           {all ? "Show fewer" : `Show ${rows.length} latest`}
         </button>
       )}
-    </Panel>
-  );
-}
-
-function EveryForecast({ rows }: { rows: PickRow[] }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <Panel aria-label="Every forecast">
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex w-full items-center justify-between gap-3 px-4 py-3.5 text-left text-[13.5px] font-medium text-fg-2 hover:text-fg sm:px-5">
-        Search all {rows.length.toLocaleString()} upcoming forecasts
-        <ChevronDown aria-hidden className={cn("h-4 w-4 transition-transform", open && "rotate-180")} />
-      </button>
-      {open && <PicksBoard rows={rows} />}
     </Panel>
   );
 }
@@ -578,11 +565,11 @@ export function ModelPicksView() {
     <div className="mx-auto max-w-[1080px] space-y-4">
       <Signals rows={rows} rec={rec} now={now} generatedAt={q.data?.generated_at} />
       <GamePicks league={league === "CBB" ? "CBB" : "NBA"} rows={rows} rec={rec} now={now} />
+      {league !== "CBB" && <Props rows={rows} rec={rec} />}
       {rec?.start && <RecordByKind rec={rec} />}
       {rec?.start && <Results rec={rec} />}
-      {!!rows.length && <EveryForecast rows={rows} />}
       <p className="px-1 text-[13px] leading-5 text-muted">
-        A bet means the model sees at least 2% expected value and past picks of the same kind made money over 50 or more games. That is not a guarantee{rec?.by_tier?.bet ? `: bets so far are ${units(rec.by_tier.bet.units)}` : ""}. Never stake money you
+        A bet is priced from −150 to +150, and means the model sees at least 2% expected value and that past picks of the same kind made money over 50 or more games. That is not a guarantee{rec?.by_tier?.bet ? `: bets so far are ${units(rec.by_tier.bet.units)}` : ""}. Never stake money you
         can&apos;t afford to lose. Sports betting is for adults of legal age where it is permitted. If gambling is causing problems, call or text 1-800-GAMBLER.
       </p>
     </div>
@@ -592,7 +579,7 @@ export function ModelPicksView() {
 /** The model's calls for one game, shown under the game header. */
 export function GameCalls({ gameId, league }: { gameId: number; league: string }) {
   const q = useApi<{ rows: PickRow[] }>(`/api/picks/board?league=${league}`);
-  const rows = (q.data?.rows ?? []).filter((r) => r.game.id === gameId && r.group !== "props");
+  const rows = (q.data?.rows ?? []).filter((r) => r.game.id === gameId && r.group !== "props" && r.near_even && (r.tier !== "pass" || r.projection));
   if (!rows.length) return null;
   const order = { bet: 0, lean: 1, pass: 2 } as const;
   return (
@@ -602,9 +589,11 @@ export function GameCalls({ gameId, league }: { gameId: number; league: string }
         {[...rows].sort((a, b) => order[a.tier] - order[b.tier] || b.ev - a.ev).map((r) => (
           <span key={r.id} className="flex items-center gap-1.5 text-sm">
             <TierTag tier={r.tier} />
-            <span className={r.tier === "pass" ? "text-muted" : "font-medium text-fg"}>{r.pick}</span>
-            <span className="num text-xs text-muted">
-              {american(r.price)} · {pct(r.model_prob, 0)} vs {pct(r.breakeven, 0)} · EV {signed(r.ev * 100, 1)}%{r.stake ? ` · ${r.stake}u` : ""}
+            <span className={r.tier === "pass" ? "text-muted" : "font-medium text-fg"}>{r.tier === "pass" ? r.projection!.pick : r.pick}</span>
+            <span className="text-xs text-muted">
+              {r.tier === "pass"
+                ? `model ${r.group === "total" ? num(r.projection!.value, 1) : byMargin(r.game, r.projection!.value)}`
+                : `${american(r.price)}, ${r.worst_price === r.price ? "skip at any worse price" : `skip if worse than ${american(r.worst_price)}`}`}
             </span>
           </span>
         ))}

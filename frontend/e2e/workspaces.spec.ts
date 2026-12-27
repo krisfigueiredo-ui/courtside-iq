@@ -62,7 +62,9 @@ test("picks page shows a signal, the NBA picks and results that only count bets"
   await page.goto("picks/");
   const main = page.locator("main");
   await expect(main.getByRole("region", { name: "Bet signals" })).toContainText(/No bets right now|bets? open/, { timeout: 20_000 });
-  await expect(main.getByRole("region", { name: "NBA picks" })).toContainText(/NBA picks, game by game/);
+  await expect(main.getByRole("region", { name: "NBA picks" })).toContainText(/NBA spreads, totals and close winners/);
+  const nba = await main.getByRole("region", { name: "NBA picks" }).innerText();
+  for (const price of nba.match(/[+-]\d{3,}\b/g) ?? []) expect(Math.abs(+price), price).toBeLessThanOrEqual(150);
   const results = main.getByRole("region", { name: "Results" });
   await expect(results).toContainText(/What the page called a bet|No graded bets yet/);
   const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);

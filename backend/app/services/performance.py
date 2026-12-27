@@ -41,7 +41,7 @@ def official_predictions(db: Session, league: str | None = None, include_pending
             home_team_id=ht.id, away_team_id=at.id, selection_team=sel_team.abbreviation if sel_team else None,
             home_conf=confs.get(ht.conference_id), away_conf=confs.get(at.conference_id), is_demo=p.is_demo,
             mode=(p.details or {}).get("mode"), p_push=float((p.details or {}).get("p_push") or 0.0),
-            tier=(p.details or {}).get("tier"),
+            tier=(p.details or {}).get("tier"), model_only_mean=(p.details or {}).get("model_only_mean"),
         ))
     df = pd.DataFrame(rows)
     if df.empty:

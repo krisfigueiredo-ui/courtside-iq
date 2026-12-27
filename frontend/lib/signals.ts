@@ -47,6 +47,9 @@ const payout = (american: number) => (american > 0 ? american / 100 : 100 / -ame
 /** True when price `a` pays less than price `b`. */
 export const priceWorse = (a: number, b: number) => payout(a) < payout(b) - 1e-9;
 
+/** The page only deals in bets close to 50/50: -150 to +150. Matches EVEN_PRICE in backend picks.py. */
+export const isNearEven = (price: number | null | undefined): price is number => price != null && Math.abs(price) <= 150;
+
 export interface CheckablePick {
   market: string;
   selection: string;

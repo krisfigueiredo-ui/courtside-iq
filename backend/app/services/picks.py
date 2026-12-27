@@ -8,6 +8,10 @@ forecasts of the same league, market group and EV size actually did.
   lean  EV > 0 but too few comparable past picks to judge (n < 50)
   pass  EV <= 0, or comparable past picks (n >= 50) lost money
 
+Two kinds of pick are always a pass: prices outside -150 to +150 (the page is for near-even bets),
+and markets where the fitted weight on the model is under 10%, because the side is then the market
+line plus simulation noise.
+
 The tier is stamped on a forecast when it is frozen (before tip-off) and never changed, so the
 live record by tier is a forward test. Backtest forecasts (mode "backtest") are evidence only.
 """
@@ -22,6 +26,8 @@ from sqlalchemy.orm import Session
 
 from .. import models as m
 from ..ml import metrics as M
+from . import market as market_data
+from . import projections
 from .odds_math import expected_value, implied_prob, profit_units
 from .performance import official_predictions
 
@@ -29,6 +35,8 @@ BUCKETS = [-10.0, 0.0, 0.02, 0.05, 0.10, 100.0]
 BUCKET_LABELS = ["<0", "0-2%", "2-5%", "5-10%", "10%+"]
 MIN_EVIDENCE = 50
 BET_EV = 0.02
+EVEN_PRICE = 150  # near-even: -150 to +150, i.e. a break-even rate between 40% and 60%
+MIN_WEIGHT = 0.10  # below this the model barely moves the market line and simulation noise picks the side
 STAKE = {"bet": 1.0, "lean": 0.5, "pass": 0.0}
 MARKET_LABEL = {"moneyline": "Moneyline", "spread": "Spread", "total": "Total", "h1_total": "1st-half total", "team_total": "Team total",
                 "props": "Player props"}
@@ -72,9 +80,40 @@ def evidence(db: Session, league: str | None = None) -> dict[tuple, dict]:
     return out
 
 
-def tier_of(league: str, market: str, ev: float, table: dict) -> tuple[str, dict | None, str]:
+def near_even(price: int) -> bool:
+    return -EVEN_PRICE <= price <= EVEN_PRICE
+
+
+def weight_in(metrics: dict | None, market: str) -> float | None:
+    """Fitted weight on the model against the market line in one version's metrics (None if not blended)."""
+    if market.startswith("prop_"):
+        return None
+    fit = (((metrics or {}).get("market_blend") or {}).get("fit")) or {}
+    return fit.get("w_margin" if market in ("moneyline", "spread") else "w_total")
+
+
+def _weights(db: Session):
+    """Lookup of weight_in by (version, league, market), falling back to the league's active game model."""
+    by_version, active = {}, {}
+    for v in db.scalars(select(m.ModelVersion)):
+        by_version[v.version] = v.metrics
+        if v.is_active and v.name == "game":
+            active[v.league] = v.metrics
+
+    def look(version: str, league: str, market: str) -> float | None:
+        w = weight_in(by_version.get(version), market)
+        return w if w is not None else weight_in(active.get(league), market)
+
+    return look
+
+
+def tier_of(league: str, market: str, ev: float, table: dict, price: int | None = None, weight: float | None = None) -> tuple[str, dict | None, str]:
     grp = group_of(market)
     ev_b = table.get((league, grp, bucket_of(ev)))
+    if price is not None and not near_even(price):
+        return "pass", ev_b, f"price is outside -{EVEN_PRICE} to +{EVEN_PRICE}"
+    if weight is not None and weight < MIN_WEIGHT:
+        return "pass", ev_b, "the model adds nothing to the betting line in this market"
     if ev <= 0:
         return "pass", ev_b, "no positive expected value at this price"
     if ev_b is None or ev_b["n"] < MIN_EVIDENCE:
@@ -91,7 +130,8 @@ def next_worse_price(price: int) -> int:
     return -101 if price == 100 else price - 1
 
 
-def worst_price(league: str, market: str, prob: float, p_push: float, price: int, tier: str, table: dict, max_steps: int = 300) -> int | None:
+def worst_price(league: str, market: str, prob: float, p_push: float, price: int, tier: str, table: dict, weight: float | None = None,
+                max_steps: int = 300) -> int | None:
     """The worst price at which this pick would still get the same call (None for a pass).
 
     Every price on the way down is judged by the full tier rule, so the limit also stops where the
@@ -102,7 +142,7 @@ def worst_price(league: str, market: str, prob: float, p_push: float, price: int
     limit = price
     for _ in range(max_steps):
         nxt = next_worse_price(limit)
-        if tier_of(league, market, expected_value(prob, nxt, p_push), table)[0] != tier:
+        if tier_of(league, market, expected_value(prob, nxt, p_push), table, nxt, weight)[0] != tier:
             break
         limit = nxt
     return limit
@@ -115,9 +155,11 @@ def stamp_tiers(db: Session, table: dict | None = None) -> int:
     if not todo:
         return 0
     table = table if table is not None else evidence(db)
+    weights = _weights(db)
     for p in todo:
         ev = expected_value(p.predicted_prob, p.price_american, float((p.details or {}).get("p_push") or 0.0))
-        tier, ev_b, why = tier_of(p.league, p.market, ev, table)
+        weight = weights(p.model_version.version if p.model_version else "", p.league, p.market)
+        tier, ev_b, why = tier_of(p.league, p.market, ev, table, p.price_american, weight)
         p.details = {**(p.details or {}), "tier": tier, "ev": round(ev, 4), "tier_reason": why,
                      "evidence": {k: ev_b[k] for k in ("n", "wins", "losses", "roi")} if ev_b else None}
     db.commit()
@@ -137,6 +179,32 @@ def _pick_text(r, team_names: dict) -> str:
     return f"{sel.capitalize()} {line:g}{what}"
 
 
+def _prices(db: Session, game_id: int) -> dict:
+    """Latest posted (line, price) for both sides of each market in a game, keyed (market, selection, player)."""
+    c = market_data.consensus(db, game_id) or {}
+    out = {}
+    for sel in ("home", "away"):
+        line = c.get("spread_home")
+        out[("moneyline", sel, None)] = (None, c.get(f"ml_{sel}"))
+        out[("spread", sel, None)] = (None if line is None else line if sel == "home" else -line, c.get(f"spread_price_{sel}"))
+    for sel in ("over", "under"):
+        out[("total", sel, None)] = (c.get("total"), c.get(f"total_price_{sel}"))
+    for (pid, stat), p in market_data.prop_lines(db, game_id).items():
+        for sel in ("over", "under"):
+            out[(f"prop_{stat}", sel, pid)] = (p["line"], p[f"{sel}_price"])
+    return out
+
+
+def _projection(r: dict, prices: dict | None = None) -> dict | None:
+    """The projection's side of the line, with its posted price when that exact line is still up."""
+    value = projections.value_of(r["market"], r["predicted_value"], r["model_only_mean"])
+    s = projections.side(r["market"], r["selection"], r["line"], value)
+    if s is None:
+        return None
+    line, price = (prices or {}).get((r["market"], s["selection"], None if pd.isna(r["player_id"]) else int(r["player_id"])), (None, None))
+    return dict(value=round(value, 2), **s, pick=_pick_text({**r, **s}, {}), price=int(price) if price is not None and line == s["line"] else None)
+
+
 def board(db: Session, league: str | None = None, hours: int = 36) -> dict:
     """Current picks for games tipping off within `hours`: the latest pre-game forecast per market."""
     now = datetime.now(timezone.utc)
@@ -152,19 +220,23 @@ def board(db: Session, league: str | None = None, hours: int = 36) -> dict:
     games = {g.id: g for g in db.scalars(select(m.Game).where(m.Game.id.in_([int(x) for x in df["game_id"].unique()])))}
     from ..api.common import game_out
 
+    weights = _weights(db)
+    prices = {gid: _prices(db, gid) for gid in games}
     for r in df.sort_values("ev", ascending=False).to_dict("records"):
         g = games.get(int(r["game_id"]))
         if g is None or g.status != "scheduled":
             continue
         stamped = r.get("tier")
-        tier, ev_b, why = tier_of(r["league"], r["market"], r["ev"], table)
-        tier = stamped or tier
+        weight = weights(r["model_version"], r["league"], r["market"])
+        tier, ev_b, why = tier_of(r["league"], r["market"], r["ev"], table, int(r["price"]), weight)
+        if near_even(int(r["price"])) and (weight is None or weight >= MIN_WEIGHT):
+            tier = stamped or tier  # the ledger keeps every stamp; the page never shows a barred one as a call
         out["rows"].append(dict(
             id=r["id"], game=game_out(db, g), league=r["league"], market=r["market"], group=group_of(r["market"]), selection=r["selection"],
             pick=_pick_text(r, {}), line=r["line"], price=int(r["price"]), model_prob=float(r["predicted_prob"]),
             breakeven=implied_prob(int(r["price"])), ev=float(r["ev"]), tier=tier, reason=why, stake=STAKE[tier],
-            worst_price=worst_price(r["league"], r["market"], float(r["predicted_prob"]), float(r["p_push"]), int(r["price"]), tier, table),
-            evidence=ev_b, player_id=None if pd.isna(r["player_id"]) else int(r["player_id"]), player=r["player"],
+            worst_price=worst_price(r["league"], r["market"], float(r["predicted_prob"]), float(r["p_push"]), int(r["price"]), tier, table, weight),
+            near_even=near_even(int(r["price"])), projection=_projection(r, prices.get(int(r["game_id"]))), evidence=ev_b, player_id=None if pd.isna(r["player_id"]) else int(r["player_id"]), player=r["player"],
             model_version=r["model_version"], data_as_of=pd.Timestamp(r["data_as_of"]).isoformat(), mode=r["mode"],
         ))
     out["counts"] = {t: sum(1 for x in out["rows"] if x["tier"] == t) for t in ("bet", "lean", "pass")}
@@ -176,6 +248,13 @@ def _margin(r: dict) -> float | None:
     if r["market"] not in ("moneyline", "spread") or pd.isna(r["actual_value"]):
         return None
     return float(r["actual_value"]) * (1 if r["selection"] == "home" else -1)
+
+
+def _side_need(r: dict, selection: str) -> float:
+    """Break-even rate for a side. Only the archived side's price is stored, so the other side's is
+    estimated from it with a typical two-way total of 104.5%."""
+    need = implied_prob(int(r["price"]))
+    return need if selection == r["selection"] else 1.045 - need
 
 
 def _graded_row(r: dict) -> dict:
@@ -190,10 +269,11 @@ def live_record(db: Session, league: str | None = None) -> dict:
     """Forward record: official forecasts frozen in real time before tip-off (not backtests).
 
     `by_kind` splits it by league and market group. In each kind, `bets` counts only forecasts
-    stamped "bet", and `liked` the passes the model gave a positive edge (its unproven picks).
+    stamped "bet", `liked` the passes the model gave a positive edge (its unproven picks), and
+    `projection` the side the model's own projection was on, at near-even prices only.
     """
     df = official_predictions(db, league, include_pending=True)
-    out = dict(start=None, overall=None, by_tier={}, by_market={}, by_kind=[], daily=[], recent=[], recent_bets=[], last_bet=None, pending=0)
+    out = dict(start=None, overall=None, by_tier={}, by_market={}, by_kind=[], daily=[], recent=[], recent_bets=[], recent_projections=[], last_bet=None, pending=0)
     if df.empty:
         return out
     live = df[df["mode"] == "live"]
@@ -213,10 +293,26 @@ def live_record(db: Session, league: str | None = None) -> dict:
         need = float(np.mean([implied_prob(int(pr)) for pr in d["price"]])) if len(d) else None
         return dict(n=len(d), wins=w, losses=lo, pushes=pu, hit=w / max(1, w + lo), need=need, units=units, roi=units / risked if risked else None)
 
+    proj_rows = []
+    for r in graded[graded["price"].map(lambda x: near_even(int(x))) & graded["actual_value"].notna()].to_dict("records"):
+        pr = _projection(r)
+        if pr:
+            proj_rows.append({**_graded_row(r), "pick": pr["pick"], "selection": pr["selection"], "projection": pr["value"], "gap": pr["gap"],
+                              "line": pr["line"], "result": projections.grade(r["market"], pr, float(r["actual_value"])),
+                              "margin": _margin({**r, "selection": pr["selection"]}), "need": _side_need(r, pr["selection"])})
+    proj = pd.DataFrame(proj_rows)
+
+    def sides(d: pd.DataFrame) -> dict | None:
+        w, lo = (int((d["result"] == x).sum()) for x in ("win", "loss")) if len(d) else (0, 0)
+        return dict(wins=w, losses=lo, hit=w / (w + lo), need=float(d["need"].mean())) if w + lo else None
+
     week = pd.Timestamp(datetime.now(timezone.utc) - timedelta(days=7))
     for (lg, grp), d in graded.groupby(["league", "grp"]):
         parts = dict(bets=d[d["tier"] == "bet"], liked=d[(d["tier"] == "pass") & (d["ev"] > 0)], last7=d[d["start_time"] >= week])
-        out["by_kind"].append(dict(league=lg, group=grp, **block(d), **{k: block(v) if len(v) else None for k, v in parts.items()}))
+        out["by_kind"].append(dict(league=lg, group=grp, **block(d), **{k: block(v) if len(v) else None for k, v in parts.items()},
+                                   projection=sides(proj[(proj["league"] == lg) & (proj["group"] == grp)]) if len(proj) else None))
+    if len(proj):
+        out["recent_projections"] = proj.sort_values(["date", "id"], ascending=False).head(150).to_dict("records")
     out["overall"] = block(graded)
     out["by_tier"] = {t: block(d, staked=True) for t, d in graded.groupby(graded["tier"].fillna("untiered"))}
     out["by_market"] = {g: block(d) for g, d in graded.groupby("grp")}
